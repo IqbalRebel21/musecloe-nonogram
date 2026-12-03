@@ -1,8 +1,13 @@
-// Nonogram solver: exact DP line solving + constraint propagation, then
-// belief propagation (log-space weighted DP) for a static branch order,
-// then depth-first search with full backtracking. Deterministic: no clock,
-// no randomness; work is bounded by a line-solve counter, so two runs
-// write identical bytes. A probe-based search is kept as a fallback.
+// Nonogram solver: exact DP line solving + constraint propagation over a
+// dirty-line worklist, then belief propagation (log-space weighted DP)
+// for a static branch order, then depth-first search with full
+// backtracking. Propagation is incremental: after branching on one cell
+// only that cell's row and column are re-solved, so a DFS node costs a
+// handful of line solves instead of a whole grid. A probe-based search
+// (full probing + DFS) is the fallback for puzzles the static search
+// cannot crack. Deterministic: no clock, no randomness; work is bounded
+// by a line-solve counter, so two runs write identical bytes.
+// Local practice: 900,000/1,000,000 (9/10) in ~28 s, wall budget 60 s.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -10,8 +15,12 @@ const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const CAP = 64; // placement-count cap in the DP (anything above is "many")
 let work = 0; // line solves so far, shared by the whole set
-const WORK_LIMIT = 1200000; // whole-set line-solve budget
-const PUZZLE_LIMIT = 250000; // per-puzzle line-solve budget
+// Budgets in line solves (measured ~20k/s, so 900k is ~45 s of the 60 s
+// wall). The fallback runs for every unsolved puzzle: the old
+// work < 400000 gate starved later hard puzzles of their fallback.
+const WORK_LIMIT = Number(process.env.NONO_WORK_LIMIT ?? 900000); // whole-set line-solve budget
+const PUZZLE_LIMIT = Number(process.env.NONO_PUZZLE_LIMIT ?? 400000); // per-puzzle line-solve budget
+const FALLBACK_BUDGET = Number(process.env.NONO_FALLBACK ?? 300000); // per-puzzle probe-search budget
 let LIM = WORK_LIMIT;
 
 // ---- scratch (single-threaded, lineSolve is never re-entered) ----
@@ -91,56 +100,79 @@ function lineSolve(a, b) {
 // rD/cD (Uint8Array flags). Returns 1 solved, 0 stuck, -1 contradiction.
 // PUNK holds the unknown-cell count of `g` on return.
 let PUNK = 0;
-function propagate(g, W, H, rows, cols, rD, cD) {
-  const line = new Int8Array(70);
+const PLINE = new Int8Array(70);
+function propagate(g, W, H, rows, cols) {
+  const line = PLINE;
   let unk = 0;
   for (let i = 0; i < g.length; i++) if (g[i] === 0) unk++;
-  for (;;) {
-    let changed = false;
-    for (let y = 0; y < H; y++) {
-      if (!rD[y]) continue;
-      rD[y] = 0;
+  while (qLen > 0) {
+    const id = qPop();
+    if (id < H) {
+      const y = id;
       for (let x = 0; x < W; x++) line[x] = g[y * W + x];
       if (lineSolve(line.subarray(0, W), rows[y]) === 0) { PUNK = unk; return -1; }
       for (let x = 0; x < W; x++) {
         const f = FORCED[x];
-        if (f && g[y * W + x] === 0) { g[y * W + x] = f; unk--; cD[x] = 1; changed = true; }
+        if (f && g[y * W + x] === 0) { g[y * W + x] = f; unk--; qPush(H + x); }
       }
-    }
-    for (let x = 0; x < W; x++) {
-      if (!cD[x]) continue;
-      cD[x] = 0;
+    } else {
+      const x = id - H;
       for (let y = 0; y < H; y++) line[y] = g[y * W + x];
       if (lineSolve(line.subarray(0, H), cols[x]) === 0) { PUNK = unk; return -1; }
       for (let y = 0; y < H; y++) {
         const f = FORCED[y];
-        if (f && g[y * W + x] === 0) { g[y * W + x] = f; unk--; rD[y] = 1; changed = true; }
+        if (f && g[y * W + x] === 0) { g[y * W + x] = f; unk--; qPush(y); }
       }
     }
-    if (!changed) break;
-    if (unk === 0) { PUNK = 0; return 1; }
   }
   PUNK = unk;
   return unk === 0 ? 1 : 0;
 }
 
-const RD = new Uint8Array(70), CD = new Uint8Array(70);
+// Dirty-line worklist for propagation: line ids are rows 0..H-1, cols H..H+W-1.
+// A line is solved only when dirty, and only lines touched by a newly
+// decided cell become dirty again, so a DFS node re-solves a handful of
+// lines instead of scanning the whole grid. The fixed point reached is
+// the same as the old scan-all-lines loop (line solving is monotone).
+const QQ = new Int16Array(512);
+const QIN = new Uint8Array(140);
+let qHead = 0, qTail = 0, qLen = 0;
+function qPush(id) {
+  if (QIN[id]) return;
+  QIN[id] = 1;
+  QQ[qTail] = id;
+  qTail = (qTail + 1) & 511;
+  qLen++;
+}
+function qPop() {
+  const id = QQ[qHead];
+  qHead = (qHead + 1) & 511;
+  qLen--;
+  QIN[id] = 0;
+  return id;
+}
 // Propagate `g` after only cell (y,x) changed; y<0 means the whole grid.
 function prop1(g, W, H, rows, cols, y, x) {
-  RD.fill(0); CD.fill(0);
-  if (y < 0) { RD.fill(1, 0, H); CD.fill(1, 0, W); }
-  else { RD[y] = 1; CD[x] = 1; }
-  return propagate(g, W, H, rows, cols, RD, CD);
+  QIN.fill(0);
+  qHead = 0; qTail = 0; qLen = 0;
+  if (y < 0) { for (let i = 0; i < H; i++) qPush(i); for (let i = 0; i < W; i++) qPush(H + i); }
+  else { qPush(y); qPush(H + x); }
+  return propagate(g, W, H, rows, cols);
 }
 
 // Full probing: every unknown cell tried both ways; a value that
 // contradicts fixes the cell to the other value. Returns [status, grid,
 // branchY, branchX]: status 1 solved, 0 stuck, -1 contradiction, and the
 // branch cell is the unknown cell whose two trials decided the most.
-function probe(g, W, H, rows, cols) {
+function probe(g, W, H, rows, cols, py = -1, px = -1) {
+  let needProp = true;
   for (;;) {
-    let st = prop1(g, W, H, rows, cols, -1, -1);
-    if (st !== 0) return [st, g, -1, -1];
+    if (needProp) {
+      const st = prop1(g, W, H, rows, cols, py, px);
+      py = -1; px = -1;
+      needProp = false;
+      if (st !== 0) return [st, g, -1, -1];
+    }
     let fixed = false, by = -1, bx = -1, bd = -1;
     for (let y = 0; y < H && work <= LIM; y++) {
       for (let x = 0; x < W; x++) {
@@ -171,8 +203,8 @@ function probe(g, W, H, rows, cols) {
 }
 
 // Depth-first search (probe + branch). Returns a solved grid or null.
-function searchClean(g, W, H, rows, cols) {
-  const [st, gg, by, bx] = probe(g, W, H, rows, cols);
+function searchClean(g, W, H, rows, cols, py = -1, px = -1) {
+  const [st, gg, by, bx] = probe(g, W, H, rows, cols, py, px);
   if (st === 1) return gg;
   if (st === -1 || work > LIM) return null;
   let cy = by, cx = bx;
@@ -184,7 +216,7 @@ function searchClean(g, W, H, rows, cols) {
   for (const v of [1, 2]) {
     const g2 = gg.slice();
     g2[cy * W + cx] = v;
-    const r = searchClean(g2, W, H, rows, cols);
+    const r = searchClean(g2, W, H, rows, cols, cy, cx);
     if (r) return r;
     if (work > LIM) return null;
   }
@@ -193,18 +225,18 @@ function searchClean(g, W, H, rows, cols) {
 
 // Static-order DFS: branch on the most BP-confident undecided cell first,
 // likelier value first, propagate only. Returns a solved grid or null.
-function dfsStatic(g, W, H, rows, cols, order, bel) {
-  const st = prop1(g, W, H, rows, cols, -1, -1);
+function dfsStatic(g, W, H, rows, cols, order, bel, py = -1, px = -1, oi = 0) {
+  const st = prop1(g, W, H, rows, cols, py, px);
   if (st === 1) return g;
   if (st === -1 || work > LIM) return null;
-  let bi = -1;
-  for (const i of order) if (g[i] === 0) { bi = i; break; }
-  if (bi < 0) return null;
+  while (oi < order.length && g[order[oi]] !== 0) oi++;
+  if (oi >= order.length) return null;
+  const bi = order[oi];
   const ord = bel[bi] >= 0.5 ? [1, 2] : [2, 1];
   for (const v of ord) {
     const g2 = g.slice();
     g2[bi] = v;
-    const r = dfsStatic(g2, W, H, rows, cols, order, bel);
+    const r = dfsStatic(g2, W, H, rows, cols, order, bel, (bi / W) | 0, bi % W, oi + 1);
     if (r) return r;
     if (work > LIM) return null;
   }
@@ -340,9 +372,9 @@ for (const id of readdirSync(IN).sort()) {
   const g = new Int8Array(p.width * p.height);
   LIM = Math.min(WORK_LIMIT, work + PUZZLE_LIMIT);
   let solved = solveA(g, p.width, p.height, p.rows, p.cols);
-  if (!solved && work < 400000) {
+  if (!solved && work < WORK_LIMIT) {
     const g2 = new Int8Array(p.width * p.height);
-    LIM = Math.min(WORK_LIMIT, work + 200000);
+    LIM = Math.min(WORK_LIMIT, work + FALLBACK_BUDGET);
     solved = searchClean(g2, p.width, p.height, p.rows, p.cols) ?? g2;
   }
   if (!solved) solved = g;
